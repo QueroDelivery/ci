@@ -11,6 +11,7 @@ The Terraform module lives in [`QueroDelivery/terraform`](https://github.com/Que
 - **Locking.** The state bucket uses S3 lock files (`use_lockfile`, Terraform 1.10+).
 - **Served folder.** In stage and prod, CloudFront serves the `main/` folder of the bucket (`origin_path=/main`). Preview is unchanged.
 - **Releases.** In stage and prod, each deploy uploads the build to `releases/<YYYYMMDD-HHMM>-<sha7>/` (date and time in Brasília) with a `release.json`: `id`, `version` (from `package.json`, read after `yarn release`), `commit`, `date`, `author`, `environment`, and `run_url`. The deploy then promotes that folder to `main/`: `assets/` first, then the other files, `index.html`, and `release.json` last. Old files in `main/assets/` are kept, so a tab that still has the previous `index.html` can load its chunks. `main/release.json` tells which release is live.
+- **Retention.** After the cache invalidation, stage and prod keep the newest `release_retention` folders in `releases/` (default `10`, counting the live one) and delete the older ones. The release in `main/release.json` and the one just deployed are never deleted, so after a rollback to an older release the bucket can hold one extra folder. Only folders named `<YYYYMMDD-HHMM>-<suffix>` are counted. A failed cleanup is a warning, not a failed deploy, and the next deploy retries it.
 - **One at a time.** Deploys of one application and environment share the concurrency group `spa-<owner>/<repo>-<environment>` and are never cancelled mid-run. A new run waits for the current one. When several runs are waiting, GitHub keeps only the newest. Previews are not queued.
 - **Migration to `main/`.** The first stage or prod deploy on this release copies the files at the bucket root to `main/` and to `releases/<YYYYMMDD-HHMM>-legacy/` before Terraform points CloudFront at `/main`, so the site never reads an empty folder. Later deploys skip this step because `main/index.html` already exists. The old files at the root stay in the bucket and are not served.
 - **Name.** The application name, the Route 53 record, and the preview prefix come from the `name` field in `package.json`. The workflow removes the npm scope, lowercases the name, and replaces any character outside `a-z0-9-` with `-`. `@querodelivery/qd-plan` becomes `qd-plan`.
@@ -285,6 +286,7 @@ Common failures:
 | `create_pr_in_main` | `boolean` | No | `false` | On `stage`, opens a pull request from `stage` to `main` when one is not already open. |
 | `build_node_options` | `string` | No | empty | `NODE_OPTIONS` for the build step only, for example `--max-old-space-size=2048` when the build runs out of memory. Install, tests and release keep the Node.js defaults. |
 | `custom_aliases` | `string` | No | empty | Optional Terraform list of extra CloudFront aliases, for example `["qdplan.querodelivery.com"]`. Empty omits the variable and the module keeps its default `[]`. |
+| `release_retention` | `number` | No | `10` | Releases kept in `releases/` in stage and prod, counting the live one. See [Architecture](#architecture). Ignored in preview. |
 
 ## Secrets
 
