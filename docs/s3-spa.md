@@ -214,7 +214,16 @@ The rollback:
 
 It deletes nothing, needs no approval (prod included, unless the GitHub environment itself has required reviewers), and waits for a deploy of the same environment that is running, because both use the same concurrency group. The next deploy puts the newest build back on the air.
 
-`version` takes the dropdown text, `VERSION (YYYYMMDD-HHMM-sha7)`, or the bare `YYYYMMDD-HHMM-sha7`. Keep the two marker comments around the options.
+`version` takes the dropdown text, `VERSION (YYYYMMDD-HHMM-sha7)`, or the bare `YYYYMMDD-HHMM-sha7`.
+
+**The dropdown updates itself.** At the end of every stage or prod deploy, after the old releases are deleted, the deploy reads the `release.json` of each release left in the bucket and rewrites the lines between `# rollback-versions:start` and `# rollback-versions:end` in `rollback-<environment>.yml`, newest first. A release without a version (the legacy copy) shows only its id. The deploy of one environment never touches the other environment's file. It commits to the default branch of the repository as `chore(rollback): update <environment> versions [skip ci]`, so no pipeline runs. When another push got there first, it updates the branch and tries again, up to 3 times.
+
+Requirements and limits:
+
+- `WF_GITHUB_TOKEN` must be able to push to the default branch **and change workflow files** (classic token with the `workflow` scope, or fine-grained with `Workflows: write`). Without it the deploy only warns.
+- Keep exactly one start marker and one end marker, in this order, with the options between them. Their indentation is reused for the options.
+- When the file does not exist, the step is skipped. Any other failure, such as missing markers or a rejected push, is a warning in the run summary and does not fail the deploy. The next deploy rewrites the list again.
+- A rollback does not change the list. The live release is in it like any other.
 
 ```yaml
 name: Rollback stage
