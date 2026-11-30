@@ -2,14 +2,19 @@
 
 Reusable GitHub Actions workflows that build a single-page application, provision its S3 and CloudFront infrastructure with Terraform, upload the build, and invalidate the cache.
 
-The Terraform module lives in [`QueroDelivery/terraform`](https://github.com/QueroDelivery/terraform) at `infra/spa-static-frontend`. Application repositories do not keep a copy of that module. The deploy workflow checks it out at tag `v1.3.0` and applies it.
+The Terraform module lives in [`QueroDelivery/terraform`](https://github.com/QueroDelivery/terraform) at `infra/spa-static-frontend`. Application repositories do not keep a copy of that module. The deploy workflow checks it out at tag `v1.4.0` and applies it.
 
 ## Architecture
 
 - **Stage and prod.** Terraform state is isolated per application and environment: `<app_name>/<environment>/terraform.tfstate`.
 - **Preview.** State is shared at `global/preview/terraform.tfstate`. Previews reuse one S3 bucket and one wildcard CloudFront distribution.
 - **Locking.** The state bucket uses S3 lock files (`use_lockfile`, Terraform 1.10+).
+- **Served folder.** In stage and prod, CloudFront serves the `main/` folder of the bucket (`origin_path=/main`), and the build is uploaded there. Preview is unchanged.
+- **Migration to `main/`.** The first stage or prod deploy on this release copies the files at the bucket root to `main/` and to `releases/<YYYYMMDD-HHMM>-legacy/` before Terraform points CloudFront at `/main`, so the site never reads an empty folder. Later deploys skip this step because `main/index.html` already exists. The old files at the root stay in the bucket and are not served.
 - **Name.** The application name, the Route 53 record, and the preview prefix come from the `name` field in `package.json`. The workflow removes the npm scope, lowercases the name, and replaces any character outside `a-z0-9-` with `-`. `@querodelivery/qd-plan` becomes `qd-plan`.
+
+> [!WARNING]
+> After an application deploys with this release, do not pin an older CI release again. Older releases point CloudFront back at the bucket root, which still holds the files from before the migration.
 
 ## Application prerequisites
 
@@ -202,7 +207,7 @@ How it works:
 - `custom_aliases` is a Terraform list added next to the generated domain of the environment: `<app>.<hosted-zone>` in prod, `<app>.stg.<hosted-zone>` in stage.
 - `SPA_CUSTOM_CERT_ARN` replaces `certificate_arn` when it is set. The certificate must be in `us-east-1` and cover **every** alias, the generated one included.
 - Stage and prod each use their own values, passed by their own caller. Preview ignores both, because it uses one distribution shared by every application.
-- The workflow checks out Terraform `v1.3.0`, which applies both variables in stage and prod. Every deploy applies them again, so the aliases and the certificate in the caller are the source of truth.
+- The workflow checks out Terraform `v1.4.0`, which applies both variables in stage and prod. Every deploy applies them again, so the aliases and the certificate in the caller are the source of truth.
 
 Steps:
 

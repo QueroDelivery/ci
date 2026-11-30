@@ -91,7 +91,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/terraform
-          ref: v1.3.0
+          ref: v1.4.0
           path: _infra
           token: ${{ secrets.WF_GITHUB_TOKEN }}
 
@@ -111,8 +111,69 @@ jobs:
           if [ "${{ inputs.environment_type }}" = "preview" ]; then
             PREFIX="${{ steps.projectName.outputs.app_name }}/$APP_PREFIX"
           fi
+          # Stage and prod serve the main/ folder of the bucket (CloudFront origin_path=/main).
+          S3_PREFIX="main"
+          if [ "${{ inputs.environment_type }}" = "preview" ]; then
+            S3_PREFIX="$PREFIX"
+          fi
           echo "app_name=${{ steps.projectName.outputs.app_name }}" >> $GITHUB_OUTPUT
           echo "app_prefix=$PREFIX" >> $GITHUB_OUTPUT
+          echo "s3_prefix=$S3_PREFIX" >> $GITHUB_OUTPUT
+
+      # One-time migration of an existing stage/prod bucket from the root to main/.
+      # Runs before Terraform switches CloudFront to /main, so main/ is never empty
+      # while CloudFront reads it. index.html is copied last and marks the migration done.
+      - name: Copy live files to main/ (one-time migration)
+        if: inputs.environment_type != 'preview'
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          BUCKET: ${{ steps.projectName.outputs.app_name }}-${{ inputs.environment_type }}
+        run: |
+          set -euo pipefail
+
+          # Exit 0 when found, 1 when not found (404). Any other error (403, throttling)
+          # fails the step: skipping the migration by mistake would take the site down.
+          s3_exists() {
+            local err
+            if err=$("$@" 2>&1 >/dev/null); then
+              return 0
+            fi
+            if grep -qE '\((404|NoSuchBucket|NoSuchKey)\)|Not Found' <<< "$err"; then
+              return 1
+            fi
+            echo "::error::$err"
+            exit 1
+          }
+
+          if ! s3_exists aws s3api head-bucket --bucket "$BUCKET"; then
+            echo "Skipped: bucket $BUCKET does not exist yet (first deploy)"
+            exit 0
+          fi
+
+          if s3_exists aws s3api head-object --bucket "$BUCKET" --key main/index.html; then
+            echo "Skipped: main/index.html already exists, bucket already migrated"
+            exit 0
+          fi
+
+          if ! s3_exists aws s3api head-object --bucket "$BUCKET" --key index.html; then
+            echo "Skipped: no index.html at the bucket root, nothing to migrate"
+            exit 0
+          fi
+
+          LEGACY_RELEASE="releases/$(TZ=America/Sao_Paulo date '+%Y%m%d-%H%M')-legacy"
+          echo "Migrating s3://$BUCKET to main/ and $LEGACY_RELEASE/"
+
+          for DEST in "$LEGACY_RELEASE" main; do
+            aws s3 sync "s3://$BUCKET" "s3://$BUCKET/$DEST" \
+              --exclude "main/*" --exclude "releases/*" --exclude "index.html" --only-show-errors
+            aws s3 cp "s3://$BUCKET/index.html" "s3://$BUCKET/$DEST/index.html" --only-show-errors
+          done
+
+          echo "### 📦 Bucket migrado para \`main/\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Cópia da raiz guardada em \`$LEGACY_RELEASE/\`. Os arquivos antigos da raiz continuam no bucket." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Terraform Init & Apply
         id: tf_apply
@@ -157,6 +218,9 @@ jobs:
           fi
           if [ -n "$CUSTOM_CERTIFICATE_ARN" ]; then
             TF_VARS+=(-var="custom_certificate_arn=${CUSTOM_CERTIFICATE_ARN}")
+          fi
+          if [ "${{ inputs.environment_type }}" != "preview" ]; then
+            TF_VARS+=(-var="origin_path=/main")
           fi
 
           terraform apply -auto-approve -input=false "${TF_VARS[@]}"
@@ -377,7 +441,7 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_REGION: ${{ secrets.AWS_REGION }}
-          TARGET_BUCKET: ${{ steps.appPrefix.outputs.app_prefix != '' && format('s3://{0}/{1}', steps.tf_apply.outputs.s3_bucket_name, steps.appPrefix.outputs.app_prefix) || format('s3://{0}', steps.tf_apply.outputs.s3_bucket_name) }}
+          TARGET_BUCKET: ${{ format('s3://{0}/{1}', steps.tf_apply.outputs.s3_bucket_name, steps.appPrefix.outputs.s3_prefix) }}
         run: |
           aws s3 sync ./build/assets "$TARGET_BUCKET/assets" --cache-control "public, max-age=31536000, immutable"
           aws s3 sync ./build "$TARGET_BUCKET" --exclude "assets/*" --exclude "index.html" --cache-control "public, max-age=86400"
