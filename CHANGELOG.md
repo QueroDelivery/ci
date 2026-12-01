@@ -1,3 +1,14 @@
+# [5.20.0](https://github.com/QueroDelivery/ci/compare/v5.19.0...v5.20.0) (2026-12-01)
+
+
+### Features
+
+* **s3-spa:** add a reusable workflow to roll back stage and prod ([998404b](https://github.com/QueroDelivery/ci/commit/998404b9b8ccc171c4070d14283ba1e4cbb7f665))
+* **s3-spa:** keep each stage and prod build in releases/ and promote it to main/ ([8cd372b](https://github.com/QueroDelivery/ci/commit/8cd372ba1bb5feb1652c0a2716a569244f9f3a12))
+* **s3-spa:** keep only the newest stage and prod releases ([0a96bb5](https://github.com/QueroDelivery/ci/commit/0a96bb52c62bb347da91f60706b88f3ee4ba4fda))
+* **s3-spa:** keep the rollback version dropdown in sync after each deploy ([bf7a08a](https://github.com/QueroDelivery/ci/commit/bf7a08a58fe97955a61e4be7d5f93e6204737eda))
+* **s3-spa:** serve stage and prod from the main/ folder of the bucket ([de90672](https://github.com/QueroDelivery/ci/commit/de9067223ea2328639b5dc178155b7dae3a64f2b))
+
 # [5.19.0](https://github.com/QueroDelivery/ci/compare/v5.18.1...v5.19.0) (2026-11-24)
 
 
