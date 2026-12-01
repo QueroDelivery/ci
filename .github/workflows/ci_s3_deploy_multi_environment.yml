@@ -669,6 +669,110 @@ jobs:
             printf -- '- `%s`\n' "${DELETED[@]}" >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      # Keeps the version dropdown of .github/workflows/rollback-<env>.yml in sync with
+      # the releases left in the bucket. Only this environment's file is touched. The
+      # commit goes to the default branch with [skip ci]. Any failure only warns: the
+      # site is already updated and the next deploy rewrites the list again.
+      - name: Checkout rollback action
+        id: rollback_checkout
+        if: inputs.environment_type != 'preview' && env.GH_TOKEN_CI != ''
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: _rollback
+          token: ${{ secrets.WF_GITHUB_TOKEN }}
+          sparse-checkout: .github/workflows
+          fetch-depth: 1
+
+      - name: Update rollback versions
+        if: inputs.environment_type != 'preview' && steps.rollback_checkout.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        working-directory: _rollback
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          BUCKET: ${{ needs.provision_and_build.outputs.s3_bucket }}
+          ENVIRONMENT_TYPE: ${{ inputs.environment_type }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          FILE=".github/workflows/rollback-${ENVIRONMENT_TYPE}.yml"
+          START='# rollback-versions:start'
+          END='# rollback-versions:end'
+
+          warn() {
+            echo "::warning::Rollback versions were not updated: $1"
+            echo "⚠️ Lista de versões do \`rollback-${ENVIRONMENT_TYPE}.yml\` não foi atualizada: $1" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+
+          if [ ! -f "$FILE" ]; then
+            echo "Skipped: $FILE does not exist in $BRANCH"
+            exit 0
+          fi
+
+          # One option per release, newest first: "VERSION (id)", or just "id" when
+          # the release has no version (legacy) or a version with characters outside
+          # [A-Za-z0-9.+_-], so the YAML line always stays valid.
+          FOLDERS=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix releases/ --delimiter / \
+            --output json --query 'CommonPrefixes[].Prefix' | jq -r '.[]?') || warn "could not list releases/"
+          OPTIONS="$RUNNER_TEMP/rollback-options.txt"
+          : > "$OPTIONS"
+          while read -r ID; do
+            VERSION=$(aws s3 cp "s3://$BUCKET/releases/$ID/release.json" - 2>/dev/null | jq -r '.version // empty' 2>/dev/null || true)
+            if [[ "$VERSION" =~ ^[A-Za-z0-9.+_-]+$ ]]; then
+              echo "\"$VERSION ($ID)\"" >> "$OPTIONS"
+            else
+              echo "\"$ID\"" >> "$OPTIONS"
+            fi
+          done < <(printf '%s\n' "$FOLDERS" | sed -nE 's#^releases/([0-9]{8}-[0-9]{4}-[A-Za-z0-9]+)/$#\1#p' | sort -r)
+          [ -s "$OPTIONS" ] || warn "no release found in releases/"
+
+          # Replaces the lines between the markers, keeping the indentation of the start marker.
+          rewrite() {
+            [ "$(grep -cE "^[[:space:]]*${START}[[:space:]]*$" "$FILE")" = 1 ] \
+              && [ "$(grep -cE "^[[:space:]]*${END}[[:space:]]*$" "$FILE")" = 1 ] \
+              || return 1
+            awk -v start="$START" -v end="$END" -v options="$OPTIONS" '
+              function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+              trim($0) == start {
+                print; indent = $0; sub(/[^ \t].*$/, "", indent)
+                while ((getline line < options) > 0) print indent "- " line
+                inside = 1; next
+              }
+              trim($0) == end { inside = 0 }
+              !inside { print }
+              END { if (inside) exit 1 }
+            ' "$FILE" > "$FILE.new" && mv "$FILE.new" "$FILE"
+          }
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+
+          for ATTEMPT in 1 2 3; do
+            if [ "$ATTEMPT" -gt 1 ]; then
+              git fetch --depth=1 origin "$BRANCH" || warn "could not fetch $BRANCH"
+              git reset -q --hard FETCH_HEAD || warn "could not reset to the latest $BRANCH"
+            fi
+            rewrite || warn "$FILE must have exactly one '$START' and one '$END' line, in this order"
+            if git diff --quiet -- "$FILE"; then
+              echo "Rollback versions already up to date"
+              exit 0
+            fi
+            git add "$FILE"
+            git commit -q -m "chore(rollback): update ${ENVIRONMENT_TYPE} versions [skip ci]" || warn "git commit failed"
+            if git push origin "HEAD:$BRANCH"; then
+              echo "Updated $FILE ($(wc -l < "$OPTIONS") versions) in $BRANCH"
+              exit 0
+            fi
+            echo "Push rejected (attempt $ATTEMPT of 3), retrying on the latest $BRANCH"
+          done
+          warn "push to $BRANCH was rejected 3 times"
+
       - name: Output deployment URL
         env:
           TITLE: ${{ inputs.environment_type == 'preview' && '🚀 Preview disponível' || '🌐 Release disponível' }}
