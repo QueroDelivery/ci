@@ -28,6 +28,11 @@ on:
         required: false
         type: string
         default: ""
+      release_retention:
+        description: "How many releases to keep in releases/ in stage and prod, counting the live one. Older ones are deleted after each deploy; the live release is never deleted. Ignored in preview."
+        required: false
+        type: number
+        default: 10
     secrets:
       AWS_ACCESS_KEY_ID:
         required: true
@@ -75,6 +80,7 @@ jobs:
       app_prefix: ${{ steps.appPrefix.outputs.app_prefix }}
       s3_bucket: ${{ steps.tf_apply.outputs.s3_bucket_name }}
       cloudfront_id: ${{ steps.tf_apply.outputs.cloudfront_distribution_id }}
+      release_id: ${{ steps.release.outputs.release_id }}
 
     steps:
       - name: Validate environment_type input
@@ -133,6 +139,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_REGION: ${{ secrets.AWS_REGION }}
           BUCKET: ${{ steps.projectName.outputs.app_name }}-${{ inputs.environment_type }}
+          ENVIRONMENT_TYPE: ${{ inputs.environment_type }}
         run: |
           set -euo pipefail
 
@@ -175,6 +182,14 @@ jobs:
             aws s3 cp "s3://$BUCKET/index.html" "s3://$BUCKET/$DEST/index.html" \
               --copy-props metadata-directive --only-show-errors
           done
+
+          # Same shape as a deploy's release.json, so the rollback and its dropdown
+          # treat the legacy copy like any other release. Version and commit are unknown.
+          jq -n --arg id "${LEGACY_RELEASE#releases/}" --arg environment "$ENVIRONMENT_TYPE" \
+            --arg date "$(TZ=America/Sao_Paulo date '+%Y-%m-%dT%H:%M:%S%:z')" \
+            '{id: $id, version: "", commit: "", date: $date, author: "migration", environment: $environment, run_url: ""}' \
+            | aws s3 cp - "s3://$BUCKET/$LEGACY_RELEASE/release.json" \
+                --cache-control "no-cache" --content-type "application/json" --only-show-errors
 
           echo "### 📦 Bucket migrado para \`main/\`" >> "$GITHUB_STEP_SUMMARY"
           echo "Cópia da raiz guardada em \`$LEGACY_RELEASE/\`. Os arquivos antigos da raiz continuam no bucket." >> "$GITHUB_STEP_SUMMARY"
@@ -596,6 +611,63 @@ jobs:
           fi
 
           aws cloudfront create-invalidation --distribution-id $CLOUDFRONT_ID --paths "$INVALIDATION_PATH"
+
+      # Keeps the newest release_retention folders in releases/ (names start with the
+      # date, so name order is deploy order). The live release (main/release.json) and
+      # the one just deployed are never deleted. Runs after the invalidation and only
+      # warns on failure: the site is already updated, a missed cleanup runs next time.
+      - name: Delete old releases
+        if: inputs.environment_type != 'preview'
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          BUCKET: ${{ needs.provision_and_build.outputs.s3_bucket }}
+          DEPLOYED_ID: ${{ needs.provision_and_build.outputs.release_id }}
+          RETENTION: ${{ inputs.release_retention }}
+        run: |
+          set -euo pipefail
+
+          skip() {
+            echo "::warning::Old releases were not deleted: $1"
+            exit 0
+          }
+
+          [[ "$RETENTION" =~ ^[1-9][0-9]*$ ]] || skip "release_retention must be a whole number of 1 or more, got '$RETENTION'"
+
+          LIVE_ID=$(aws s3 cp "s3://$BUCKET/main/release.json" - 2>/dev/null | jq -r '.id // empty') \
+            || skip "could not read main/release.json"
+          [ -n "$LIVE_ID" ] || skip "main/release.json has no id"
+
+          FOLDERS=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix releases/ --delimiter / \
+            --output json --query 'CommonPrefixes[].Prefix' | jq -r '.[]?') \
+            || skip "could not list releases/"
+
+          # Newest first. Only folders named like a release are counted or deleted.
+          mapfile -t RELEASES < <(printf '%s\n' "$FOLDERS" \
+            | sed -nE 's#^releases/([0-9]{8}-[0-9]{4}-[A-Za-z0-9]+)/$#\1#p' | sort -r)
+
+          echo "Live: $LIVE_ID · deployed: $DEPLOYED_ID · ${#RELEASES[@]} release(s), keeping $RETENTION"
+
+          DELETED=()
+          for i in "${!RELEASES[@]}"; do
+            ID="${RELEASES[$i]}"
+            [ "$i" -lt "$RETENTION" ] && continue
+            if [ "$ID" = "$LIVE_ID" ] || [ "$ID" = "$DEPLOYED_ID" ]; then
+              echo "Kept $ID: it is live or was just deployed"
+              continue
+            fi
+            aws s3 rm "s3://$BUCKET/releases/$ID/" --recursive --only-show-errors \
+              || skip "failed to delete releases/$ID/"
+            DELETED+=("$ID")
+            echo "Deleted releases/$ID/"
+          done
+
+          if [ "${#DELETED[@]}" -gt 0 ]; then
+            echo "### 🧹 Versões antigas removidas" >> "$GITHUB_STEP_SUMMARY"
+            printf -- '- `%s`\n' "${DELETED[@]}" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Output deployment URL
         env:
