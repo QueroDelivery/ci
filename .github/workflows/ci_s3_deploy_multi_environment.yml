@@ -28,6 +28,11 @@ on:
         required: false
         type: string
         default: ""
+      release_retention:
+        description: "How many releases to keep in releases/ in stage and prod, counting the live one. Older ones are deleted after each deploy; the live release is never deleted. Ignored in preview."
+        required: false
+        type: number
+        default: 10
     secrets:
       AWS_ACCESS_KEY_ID:
         required: true
@@ -56,6 +61,14 @@ env:
   APP_PREFIX: ${{ inputs.environment_type == 'preview' && format('preview-pr-{0}', github.event.pull_request.number) || '' }}
   GH_TOKEN_CI: ${{ secrets.WF_GITHUB_TOKEN }}
 
+# Stage and prod: one deploy or rollback at a time per application and environment,
+# never cancelled in the middle (it would leave main/ half promoted). The rollback
+# workflow uses the same group name. Preview keeps one group per run, as before.
+# github.* is the caller's context, so github.repository is the application repository.
+concurrency:
+  group: ${{ inputs.environment_type == 'preview' && format('spa-{0}-preview-{1}', github.repository, github.run_id) || format('spa-{0}-{1}', github.repository, inputs.environment_type) }}
+  cancel-in-progress: false
+
 jobs:
   provision_and_build:
     name: Provision Infra & Deploy to S3
@@ -67,6 +80,7 @@ jobs:
       app_prefix: ${{ steps.appPrefix.outputs.app_prefix }}
       s3_bucket: ${{ steps.tf_apply.outputs.s3_bucket_name }}
       cloudfront_id: ${{ steps.tf_apply.outputs.cloudfront_distribution_id }}
+      release_id: ${{ steps.release.outputs.release_id }}
 
     steps:
       - name: Validate environment_type input
@@ -111,14 +125,8 @@ jobs:
           if [ "${{ inputs.environment_type }}" = "preview" ]; then
             PREFIX="${{ steps.projectName.outputs.app_name }}/$APP_PREFIX"
           fi
-          # Stage and prod serve the main/ folder of the bucket (CloudFront origin_path=/main).
-          S3_PREFIX="main"
-          if [ "${{ inputs.environment_type }}" = "preview" ]; then
-            S3_PREFIX="$PREFIX"
-          fi
           echo "app_name=${{ steps.projectName.outputs.app_name }}" >> $GITHUB_OUTPUT
           echo "app_prefix=$PREFIX" >> $GITHUB_OUTPUT
-          echo "s3_prefix=$S3_PREFIX" >> $GITHUB_OUTPUT
 
       # One-time migration of an existing stage/prod bucket from the root to main/.
       # Runs before Terraform switches CloudFront to /main, so main/ is never empty
@@ -131,6 +139,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_REGION: ${{ secrets.AWS_REGION }}
           BUCKET: ${{ steps.projectName.outputs.app_name }}-${{ inputs.environment_type }}
+          ENVIRONMENT_TYPE: ${{ inputs.environment_type }}
         run: |
           set -euo pipefail
 
@@ -168,9 +177,19 @@ jobs:
 
           for DEST in "$LEGACY_RELEASE" main; do
             aws s3 sync "s3://$BUCKET" "s3://$BUCKET/$DEST" \
-              --exclude "main/*" --exclude "releases/*" --exclude "index.html" --only-show-errors
-            aws s3 cp "s3://$BUCKET/index.html" "s3://$BUCKET/$DEST/index.html" --only-show-errors
+              --exclude "main/*" --exclude "releases/*" --exclude "index.html" \
+              --copy-props metadata-directive --only-show-errors
+            aws s3 cp "s3://$BUCKET/index.html" "s3://$BUCKET/$DEST/index.html" \
+              --copy-props metadata-directive --only-show-errors
           done
+
+          # Same shape as a deploy's release.json, so the rollback and its dropdown
+          # treat the legacy copy like any other release. Version and commit are unknown.
+          jq -n --arg id "${LEGACY_RELEASE#releases/}" --arg environment "$ENVIRONMENT_TYPE" \
+            --arg date "$(TZ=America/Sao_Paulo date '+%Y-%m-%dT%H:%M:%S%:z')" \
+            '{id: $id, version: "", commit: "", date: $date, author: "migration", environment: $environment, run_url: ""}' \
+            | aws s3 cp - "s3://$BUCKET/$LEGACY_RELEASE/release.json" \
+                --cache-control "no-cache" --content-type "application/json" --only-show-errors
 
           echo "### 📦 Bucket migrado para \`main/\`" >> "$GITHUB_STEP_SUMMARY"
           echo "Cópia da raiz guardada em \`$LEGACY_RELEASE/\`. Os arquivos antigos da raiz continuam no bucket." >> "$GITHUB_STEP_SUMMARY"
@@ -437,15 +456,89 @@ jobs:
         run: yarn build
 
       - name: Upload to S3
+        if: inputs.environment_type == 'preview'
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_REGION: ${{ secrets.AWS_REGION }}
-          TARGET_BUCKET: ${{ format('s3://{0}/{1}', steps.tf_apply.outputs.s3_bucket_name, steps.appPrefix.outputs.s3_prefix) }}
+          TARGET_BUCKET: ${{ format('s3://{0}/{1}', steps.tf_apply.outputs.s3_bucket_name, steps.appPrefix.outputs.app_prefix) }}
         run: |
           aws s3 sync ./build/assets "$TARGET_BUCKET/assets" --cache-control "public, max-age=31536000, immutable"
           aws s3 sync ./build "$TARGET_BUCKET" --exclude "assets/*" --exclude "index.html" --cache-control "public, max-age=86400"
           aws s3 cp ./build/index.html "$TARGET_BUCKET/index.html" --cache-control "no-cache" --metadata-directive REPLACE
+
+      # Stage and prod keep every build in releases/<YYYYMMDD-HHMM>-<sha7>/ with a
+      # release.json, then promote it to main/ (the folder CloudFront serves).
+      - name: Upload release to S3
+        id: release
+        if: inputs.environment_type != 'preview'
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          BUCKET: ${{ steps.tf_apply.outputs.s3_bucket_name }}
+          ENVIRONMENT_TYPE: ${{ inputs.environment_type }}
+          AUTHOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          RELEASE_ID="$(TZ=America/Sao_Paulo date '+%Y%m%d-%H%M')-${GITHUB_SHA::7}"
+          TARGET="s3://$BUCKET/releases/$RELEASE_ID"
+          # Read after semantic-release, which may have bumped the version.
+          VERSION=$(node -p "require('./package.json').version || ''")
+
+          jq -n \
+            --arg id "$RELEASE_ID" \
+            --arg version "$VERSION" \
+            --arg commit "$GITHUB_SHA" \
+            --arg date "$(TZ=America/Sao_Paulo date '+%Y-%m-%dT%H:%M:%S%:z')" \
+            --arg author "$AUTHOR" \
+            --arg environment "$ENVIRONMENT_TYPE" \
+            --arg run_url "$RUN_URL" \
+            '{id: $id, version: $version, commit: $commit, date: $date, author: $author, environment: $environment, run_url: $run_url}' \
+            > "$RUNNER_TEMP/release.json"
+
+          aws s3 sync ./build/assets "$TARGET/assets" --cache-control "public, max-age=31536000, immutable" --only-show-errors
+          aws s3 sync ./build "$TARGET" --exclude "assets/*" --exclude "index.html" --cache-control "public, max-age=86400" --only-show-errors
+          aws s3 cp ./build/index.html "$TARGET/index.html" --cache-control "no-cache" --metadata-directive REPLACE --only-show-errors
+          aws s3 cp "$RUNNER_TEMP/release.json" "$TARGET/release.json" --cache-control "no-cache" --content-type "application/json" --only-show-errors
+
+          echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Uploaded $TARGET"
+
+      # Same order as the rollback: assets first, then the other files, index.html
+      # last, then release.json. Old assets in main/ are kept, so a browser that
+      # still has the previous index.html can load its files. S3-to-S3 copies keep
+      # the Cache-Control and Content-Type set at upload. cp --recursive (not sync)
+      # copies every file even when the copy in main/ is newer.
+      - name: Promote release to main/
+        if: inputs.environment_type != 'preview'
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          BUCKET: ${{ steps.tf_apply.outputs.s3_bucket_name }}
+          RELEASE_ID: ${{ steps.release.outputs.release_id }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          SOURCE="s3://$BUCKET/releases/$RELEASE_ID"
+          MAIN="s3://$BUCKET/main"
+          COPY=(--copy-props metadata-directive --only-show-errors)
+
+          aws s3 cp "$SOURCE/assets" "$MAIN/assets" --recursive "${COPY[@]}"
+          aws s3 cp "$SOURCE" "$MAIN" --recursive \
+            --exclude "assets/*" --exclude "index.html" --exclude "release.json" "${COPY[@]}"
+          aws s3 cp "$SOURCE/index.html" "$MAIN/index.html" "${COPY[@]}"
+          aws s3 cp "$SOURCE/release.json" "$MAIN/release.json" "${COPY[@]}"
+
+          echo "### 📦 Versão publicada" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`${VERSION:-sem versão}\` · \`releases/$RELEASE_ID/\` promovida para \`main/\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Check if there are commits between stage and main
         id: check_commits
@@ -518,6 +611,63 @@ jobs:
           fi
 
           aws cloudfront create-invalidation --distribution-id $CLOUDFRONT_ID --paths "$INVALIDATION_PATH"
+
+      # Keeps the newest release_retention folders in releases/ (names start with the
+      # date, so name order is deploy order). The live release (main/release.json) and
+      # the one just deployed are never deleted. Runs after the invalidation and only
+      # warns on failure: the site is already updated, a missed cleanup runs next time.
+      - name: Delete old releases
+        if: inputs.environment_type != 'preview'
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          BUCKET: ${{ needs.provision_and_build.outputs.s3_bucket }}
+          DEPLOYED_ID: ${{ needs.provision_and_build.outputs.release_id }}
+          RETENTION: ${{ inputs.release_retention }}
+        run: |
+          set -euo pipefail
+
+          skip() {
+            echo "::warning::Old releases were not deleted: $1"
+            exit 0
+          }
+
+          [[ "$RETENTION" =~ ^[1-9][0-9]*$ ]] || skip "release_retention must be a whole number of 1 or more, got '$RETENTION'"
+
+          LIVE_ID=$(aws s3 cp "s3://$BUCKET/main/release.json" - 2>/dev/null | jq -r '.id // empty') \
+            || skip "could not read main/release.json"
+          [ -n "$LIVE_ID" ] || skip "main/release.json has no id"
+
+          FOLDERS=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix releases/ --delimiter / \
+            --output json --query 'CommonPrefixes[].Prefix' | jq -r '.[]?') \
+            || skip "could not list releases/"
+
+          # Newest first. Only folders named like a release are counted or deleted.
+          mapfile -t RELEASES < <(printf '%s\n' "$FOLDERS" \
+            | sed -nE 's#^releases/([0-9]{8}-[0-9]{4}-[A-Za-z0-9]+)/$#\1#p' | sort -r)
+
+          echo "Live: $LIVE_ID · deployed: $DEPLOYED_ID · ${#RELEASES[@]} release(s), keeping $RETENTION"
+
+          DELETED=()
+          for i in "${!RELEASES[@]}"; do
+            ID="${RELEASES[$i]}"
+            [ "$i" -lt "$RETENTION" ] && continue
+            if [ "$ID" = "$LIVE_ID" ] || [ "$ID" = "$DEPLOYED_ID" ]; then
+              echo "Kept $ID: it is live or was just deployed"
+              continue
+            fi
+            aws s3 rm "s3://$BUCKET/releases/$ID/" --recursive --only-show-errors \
+              || skip "failed to delete releases/$ID/"
+            DELETED+=("$ID")
+            echo "Deleted releases/$ID/"
+          done
+
+          if [ "${#DELETED[@]}" -gt 0 ]; then
+            echo "### 🧹 Versões antigas removidas" >> "$GITHUB_STEP_SUMMARY"
+            printf -- '- `%s`\n' "${DELETED[@]}" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Output deployment URL
         env:
