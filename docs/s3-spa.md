@@ -2,14 +2,22 @@
 
 Reusable GitHub Actions workflows that build a single-page application, provision its S3 and CloudFront infrastructure with Terraform, upload the build, and invalidate the cache.
 
-The Terraform module lives in [`QueroDelivery/terraform`](https://github.com/QueroDelivery/terraform) at `infra/spa-static-frontend`. Application repositories do not keep a copy of that module. The deploy workflow checks it out at tag `v1.3.0` and applies it.
+The Terraform module lives in [`QueroDelivery/terraform`](https://github.com/QueroDelivery/terraform) at `infra/spa-static-frontend`. Application repositories do not keep a copy of that module. The deploy workflow checks it out at tag `v1.4.0` and applies it.
 
 ## Architecture
 
 - **Stage and prod.** Terraform state is isolated per application and environment: `<app_name>/<environment>/terraform.tfstate`.
 - **Preview.** State is shared at `global/preview/terraform.tfstate`. Previews reuse one S3 bucket and one wildcard CloudFront distribution.
 - **Locking.** The state bucket uses S3 lock files (`use_lockfile`, Terraform 1.10+).
+- **Served folder.** In stage and prod, CloudFront serves the `main/` folder of the bucket (`origin_path=/main`). Preview is unchanged.
+- **Releases.** In stage and prod, each deploy uploads the build to `releases/<YYYYMMDD-HHMM>-<sha7>/` (date and time in Brasília) with a `release.json`: `id`, `version` (from `package.json`, read after `yarn release`), `commit`, `date`, `author`, `environment`, and `run_url`. The deploy then promotes that folder to `main/`: `assets/` first, then the other files, `index.html`, and `release.json` last. Old files in `main/assets/` are kept, so a tab that still has the previous `index.html` can load its chunks. `main/release.json` tells which release is live.
+- **Retention.** After the cache invalidation, stage and prod keep the newest `release_retention` folders in `releases/` (default `10`, counting the live one) and delete the older ones. The release in `main/release.json` and the one just deployed are never deleted, so after a rollback to an older release the bucket can hold one extra folder. Only folders named `<YYYYMMDD-HHMM>-<suffix>` are counted. A failed cleanup is a warning, not a failed deploy, and the next deploy retries it.
+- **One at a time.** Deploys of one application and environment share the concurrency group `spa-<owner>/<repo>-<environment>` and are never cancelled mid-run. A new run waits for the current one. When several runs are waiting, GitHub keeps only the newest. Previews are not queued.
+- **Migration to `main/`.** The first stage or prod deploy on this release copies the files at the bucket root to `main/` and to `releases/<YYYYMMDD-HHMM>-legacy/` before Terraform points CloudFront at `/main`, so the site never reads an empty folder. The legacy copy gets a `release.json` with an empty `version`, so it can be rolled back to like any other release. Later deploys skip this step because `main/index.html` already exists. The old files at the root stay in the bucket and are not served.
 - **Name.** The application name, the Route 53 record, and the preview prefix come from the `name` field in `package.json`. The workflow removes the npm scope, lowercases the name, and replaces any character outside `a-z0-9-` with `-`. `@querodelivery/qd-plan` becomes `qd-plan`.
+
+> [!WARNING]
+> After an application deploys with this release, do not pin an older CI release again. Older releases point CloudFront back at the bucket root, which still holds the files from before the migration.
 
 ## Application prerequisites
 
@@ -193,6 +201,64 @@ Production does not repeat commit lint, the typecheck, ESLint, or tests. Preview
 
 `custom_aliases` is an optional input and `SPA_CUSTOM_CERT_ARN` is an optional secret. Leave either one out and the workflow does not pass that variable. The module then keeps its default: no extra aliases, and the certificate from `certificate_arn`. To serve a domain outside the hosted zone, follow [Custom domains](#custom-domains-custom_aliases).
 
+### Rollback (`.github/workflows/rollback-stage.yml` and `rollback-prod.yml`)
+
+Puts a release kept in `releases/` back on the air, without a build. Create one file per environment: GitHub cannot filter one dropdown by another, so each action lists only the releases of its own environment. Each file runs by hand from the Actions tab (**Run workflow**).
+
+The rollback:
+
+1. Reads the bucket and the CloudFront distribution from the Terraform state of that environment (`terraform output`, no plan or apply).
+2. Checks that `releases/<id>/` exists. When it does not, the run fails before changing anything and the summary lists the releases that exist.
+3. Copies the release to `main/` in the same order as a deploy (`assets/`, the other files, `index.html`, `release.json`) and invalidates the whole cache (`/*`).
+4. Writes who ran it, from which release, and to which release in the run summary. When the chosen release is already live, it copies nothing and says so.
+
+It deletes nothing, needs no approval (prod included, unless the GitHub environment itself has required reviewers), and waits for a deploy of the same environment that is running, because both use the same concurrency group. The next deploy puts the newest build back on the air.
+
+`version` takes the dropdown text, `VERSION (YYYYMMDD-HHMM-sha7)`, or the bare `YYYYMMDD-HHMM-sha7`.
+
+**The dropdown updates itself.** At the end of every stage or prod deploy, after the old releases are deleted, the deploy reads the `release.json` of each release left in the bucket and rewrites the lines between `# rollback-versions:start` and `# rollback-versions:end` in `rollback-<environment>.yml`, newest first. A release without a version (the legacy copy) shows only its id. The deploy of one environment never touches the other environment's file. It commits to the default branch of the repository as `chore(rollback): update <environment> versions [skip ci]`, so no pipeline runs. When another push got there first, it updates the branch and tries again, up to 3 times.
+
+Requirements and limits:
+
+- `WF_GITHUB_TOKEN` must be able to push to the default branch **and change workflow files** (classic token with the `workflow` scope, or fine-grained with `Workflows: write`). Without it the deploy only warns.
+- Keep exactly one start marker and one end marker, in this order, with the options between them. Their indentation is reused for the options.
+- When the file does not exist, the step is skipped. Any other failure, such as missing markers or a rejected push, is a warning in the run summary and does not fail the deploy. The next deploy rewrites the list again.
+- A rollback does not change the list. The live release is in it like any other.
+
+```yaml
+name: Rollback stage
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Versão que volta ao ar em stage
+        required: true
+        type: choice
+        options:
+          # rollback-versions:start
+          - "2.178.0 (20261130-1613-abcdef1)"
+          # rollback-versions:end
+
+permissions:
+  contents: read
+
+jobs:
+  rollback:
+    uses: QueroDelivery/ci/.github/workflows/ci_s3_rollback.yml@v5.11.0
+    with:
+      environment_type: stage
+      version: ${{ inputs.version }}
+    secrets:
+      AWS_ACCESS_KEY_ID: ${{ secrets.NEW_AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.NEW_AWS_SECRET_ACCESS_KEY }}
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      SPA_TF_STATE_BUCKET: ${{ secrets.SPA_TF_STATE_BUCKET }}
+      WF_GITHUB_TOKEN: ${{ secrets.WF_GITHUB_TOKEN }}
+```
+
+`rollback-prod.yml` is the same file with `Rollback prod` and `environment_type: prod`.
+
 ## Custom domains (`custom_aliases`)
 
 Use this when a stage or production application must also answer on a domain outside the hosted zone, for example `manager.querodelivery.com` next to `qd-manager.app.quero.io` in prod, or `stage-manager.querodelivery.com` next to `qd-manager.stg.app.quero.io` in stage.
@@ -202,7 +268,7 @@ How it works:
 - `custom_aliases` is a Terraform list added next to the generated domain of the environment: `<app>.<hosted-zone>` in prod, `<app>.stg.<hosted-zone>` in stage.
 - `SPA_CUSTOM_CERT_ARN` replaces `certificate_arn` when it is set. The certificate must be in `us-east-1` and cover **every** alias, the generated one included.
 - Stage and prod each use their own values, passed by their own caller. Preview ignores both, because it uses one distribution shared by every application.
-- The workflow checks out Terraform `v1.3.0`, which applies both variables in stage and prod. Every deploy applies them again, so the aliases and the certificate in the caller are the source of truth.
+- The workflow checks out Terraform `v1.4.0`, which applies both variables in stage and prod. Every deploy applies them again, so the aliases and the certificate in the caller are the source of truth.
 
 Steps:
 
@@ -278,6 +344,7 @@ Common failures:
 | `create_pr_in_main` | `boolean` | No | `false` | On `stage`, opens a pull request from `stage` to `main` when one is not already open. |
 | `build_node_options` | `string` | No | empty | `NODE_OPTIONS` for the build step only, for example `--max-old-space-size=2048` when the build runs out of memory. Install, tests and release keep the Node.js defaults. |
 | `custom_aliases` | `string` | No | empty | Optional Terraform list of extra CloudFront aliases, for example `["qdplan.querodelivery.com"]`. Empty omits the variable and the module keeps its default `[]`. |
+| `release_retention` | `number` | No | `10` | Releases kept in `releases/` in stage and prod, counting the live one. See [Architecture](#architecture). Ignored in preview. |
 
 ## Secrets
 
