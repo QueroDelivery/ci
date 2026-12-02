@@ -259,6 +259,57 @@ jobs:
 
 `rollback-prod.yml` is the same file with `Rollback prod` and `environment_type: prod`.
 
+When you add the files, put one placeholder option between the markers, such as `- "aguardando o primeiro deploy"`. GitHub rejects a dropdown without options, and the next deploy of each environment replaces the placeholder with the real list. Running the rollback with the placeholder fails before changing anything.
+
+## Roll back a release
+
+Use it when a stage or prod deploy put a broken screen on the air and the fix will take longer than a few minutes. The rollback serves an earlier build again in about a minute, without a build and without changing the code in the branch.
+
+### Run it
+
+1. In the application repository, open **Actions** and pick **Rollback stage** or **Rollback prod**.
+2. Click **Run workflow**, keep the default branch, pick the version, and click **Run workflow** again.
+3. Open the run and read the summary.
+
+From a terminal, the text must match one option exactly:
+
+```bash
+gh workflow run rollback-prod.yml -R QueroDelivery/<app> -f version="2.177.0 (20261128-1102-9f3c2aa)"
+```
+
+### Choose the version
+
+Each option is `VERSION (YYYYMMDD-HHMM-sha7)`: the `package.json` version, the deploy date and time in Brasília, and the first 7 characters of the commit. The newest is first and is usually the one on the air. Pick the last one that worked, usually the second.
+
+To see what is on the air now, open `https://<site>/release.json`, or read **Versão publicada** in the summary of the last deploy. A legacy option, shown with only its id (`YYYYMMDD-HHMM-legacy`), is the copy of the site taken when the bucket moved to `main/`.
+
+### Read the summary
+
+| Summary | Meaning |
+|---|---|
+| **⏪ Rollback de stage/prod** with From, To, By, and When | Done. The cache was invalidated (`/*`). Allow a few minutes for every user to get the version. A tab that is already open keeps the old screen until it reloads. |
+| **ℹ️ Nada a fazer** | The chosen version was already on the air. Nothing was copied. |
+| **❌ Versão não encontrada** | That release is not in the bucket anymore, for example after the cleanup. Nothing was changed. The summary lists the versions that exist. |
+
+If a deploy of the same environment is running, the rollback waits for it to finish and then runs.
+
+### After the rollback
+
+> [!WARNING]
+> The branch still has the broken code. The next deploy of that environment builds the branch and puts it back on the air: any push to `stage` for stage, the next merge into `main` for prod. Revert the change or merge the fix before that.
+
+- The rollback does not touch Cloudflare. The domains in Cloudflare are **DNS only** (no proxy) and point at CloudFront, which picks the folder it serves. There is no Cloudflare cache to purge.
+- Do not go back to an older CI release in the caller workflows to "undo" something. Older releases serve the bucket root, which still holds the site from before the move to `main/`. See the warning in [Architecture](#architecture).
+
+### Troubleshooting
+
+| Problem | Cause and fix |
+|---|---|
+| The dropdown only shows a placeholder | No deploy has run since the action was added, or the list could not be written. Run a deploy of that environment. |
+| A new deploy is missing from the dropdown | The deploy summary has the warning "Lista de versões … não foi atualizada". Usually `WF_GITHUB_TOKEN` cannot change workflow files, or a marker comment was removed. See [Rollback](#rollback-githubworkflowsrollback-stageyml-and-rollback-prodyml). |
+| An option was removed by hand and came back | The deploy rewrites the whole list from the bucket. A version leaves the list only when its folder leaves `releases/`. |
+| The run fails with `version must look like …` | The text does not match an option. Pick it from the dropdown or copy it exactly. |
+
 ## Custom domains (`custom_aliases`)
 
 Use this when a stage or production application must also answer on a domain outside the hosted zone, for example `manager.querodelivery.com` next to `qd-manager.app.quero.io` in prod, or `stage-manager.querodelivery.com` next to `qd-manager.stg.app.quero.io` in stage.
