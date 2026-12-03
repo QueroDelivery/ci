@@ -25,6 +25,66 @@ jobs:
         run: |
           yarn --frozen-lockfile
 
+      # Same audit as the linting job of base_node_build.yml: keep both in sync.
+      # yarn audit exits with a bitmask of the severities (info 1, low 2,
+      # moderate 4, high 8, critical 16) that --level does not filter, and a
+      # network error also exits with 1. So the decision comes from the
+      # auditSummary of --json: without it the audit did not run, and the step
+      # fails instead of letting it pass.
+      # This workflow only runs on push to main, so an advisory only warns: it
+      # does not stop the release of code already reviewed.
+      # The registry marks "no fixed version" with patched_versions "<0.0.0".
+      - name: security audit (high and critical)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.WF_NPM_TOKEN }}
+          LEVEL: ${{ github.event_name == 'push' && 'warning' || 'error' }}
+        run: |
+          set -euo pipefail
+          report="$(mktemp)"
+
+          yarn audit --json --registry https://registry.npmjs.org/ > "$report" || true
+
+          summary="$(jq -cR 'fromjson? | select(.type == "auditSummary") | .data.vulnerabilities' "$report")"
+          if [ -z "$summary" ]; then
+            echo "::error::yarn audit returned no result (error reaching the registry?). Output:"
+            cat "$report"
+            exit 1
+          fi
+          echo "yarn audit: $summary"
+
+          # One line per advisory: --json repeats the advisory for each dependency path.
+          advisories="$(jq -rR 'fromjson? | select(.type == "auditAdvisory") | .data.advisory
+            | select(.severity == "high" or .severity == "critical")
+            | "\(if .patched_versions == "<0.0.0" then "no-fix" else "has-fix" end) \(.severity) \(.module_name) \(.vulnerable_versions) (fixed in \(.patched_versions)): \(.title) \(.url)"' \
+            "$report" | sort -u)"
+
+          fixable="$(grep -c '^has-fix ' <<< "$advisories" || true)"
+          unfixable="$(grep -c '^no-fix ' <<< "$advisories" || true)"
+
+          # The summary reports high/critical but no advisory was read: the
+          # format changed or the output was cut short. Fail instead of letting
+          # it pass.
+          found="$(jq -r '.high + .critical' <<< "$summary")"
+          if [ "$found" -gt 0 ] && [ "$((fixable + unfixable))" -eq 0 ]; then
+            echo "::error::yarn audit counts $found high/critical occurrence(s), but no advisory came in the output."
+            exit 1
+          fi
+
+          if [ "$unfixable" -gt 0 ]; then
+            echo "No fixed version (these do not block):"
+            grep '^no-fix ' <<< "$advisories" | cut -d' ' -f2-
+            echo "::warning::yarn audit: $unfixable high/critical advisory(ies) with no fixed version (listed above). They do not block; the way out is to replace or remove the package."
+          fi
+
+          if [ "$fixable" -eq 0 ]; then
+            exit 0
+          fi
+
+          echo "With a fixed version:"
+          grep '^has-fix ' <<< "$advisories" | cut -d' ' -f2-
+          echo "::$LEVEL::yarn audit found $fixable high/critical advisory(ies) with a fixed version (listed above). Upgrade the dependencies before merging."
+          [ "$LEVEL" = warning ] || exit 1
+
       - name: Release
         env:
           NPM_TOKEN: ${{ secrets.WF_NPM_TOKEN }} 

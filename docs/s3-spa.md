@@ -33,11 +33,13 @@ The Terraform module lives in [`QueroDelivery/terraform`](https://github.com/Que
 
 After `yarn install --frozen-lockfile`, the checks depend on the environment:
 
-- **Preview.** Commit message lint, `yarn tsc --build`, and `yarn lint`. On a pull request, Vitest runs the test files that import a changed file (`yarn test:ci --changed <base> --passWithNoTests`). The full `yarn test:ci` runs when the diff touches `package.json`, a lockfile, Vite or Vitest config, a `tsconfig`, or a test setup file (`setupTests`, `setup-tests`, `vitest.setup`, `test/setup`, `tests/setup`), and whenever preview starts outside a pull request. The coverage comment is posted only after that full run.
-- **Stage.** Commit message lint, `yarn tsc --build`, `yarn lint`, and the full `yarn test:ci`.
+- **Preview.** Commit message lint, `yarn tsc --build`, `yarn lint`, and the security audit (below). On a pull request, Vitest runs the test files that import a changed file (`yarn test:ci --changed <base> --passWithNoTests`). The full `yarn test:ci` runs when the diff touches `package.json`, a lockfile, Vite or Vitest config, a `tsconfig`, or a test setup file (`setupTests`, `setup-tests`, `vitest.setup`, `test/setup`, `tests/setup`), and whenever preview starts outside a pull request. The coverage comment is posted only after that full run.
+- **Stage.** Commit message lint, `yarn tsc --build`, `yarn lint`, the security audit, and the full `yarn test:ci`.
 - **Production.** Those checks are skipped. The job installs dependencies, releases, builds, and uploads the commit that already passed on stage.
 
 `yarn lint` runs only when `package.json` declares a `lint` script. Without one, the step is skipped.
+
+The security audit is the same `yarn audit` as CI-BASE (`base_node_build.yml`). A high or critical vulnerability that has a fixed version fails the job on a pull request (preview) and only warns on any other event (stage). One with no fixed version is listed with a warning and does not fail the job, since there is nothing to upgrade to. An audit that cannot reach the registry fails the job. `yarn audit` only exists in Yarn 1: a project on Yarn 2 or later gets a warning that the audit did not run.
 
 When the `lint` script is a single ESLint command, such as `eslint ./src/**/*.{ts,tsx}`, the workflow adds `--cache --cache-strategy content` and keeps the cache file in the GitHub Actions cache. ESLint then re-lints only the files whose content changed since the cached run. The cache key includes `yarn.lock`, the ESLint config, `.eslintignore`, and the `tsconfig` files, so a change to any of them starts from an empty cache. A pull request reads the cache saved by its own earlier runs or by its base branch, which stage keeps warm. A script that chains other commands (`&&`, `||`, `;`, `|`) or does not start with `eslint` runs without the cache.
 
@@ -197,7 +199,7 @@ Stage is published at `https://<app>.stg.<hosted-zone>`. Production is published
 
 The publish job sets that URL on its GitHub environment (`preview`, `stage`, or `prod`). The deployment then shows a **View deployment** button on the pull request and in the repository's **Deployments** page.
 
-Production does not repeat commit lint, the typecheck, ESLint, or tests. Preview and stage already ran those checks on the same commit.
+Production does not repeat commit lint, the typecheck, ESLint, the security audit, or tests. Preview and stage already ran those checks on the same commit.
 
 `custom_aliases` is an optional input and `SPA_CUSTOM_CERT_ARN` is an optional secret. Leave either one out and the workflow does not pass that variable. The module then keeps its default: no extra aliases, and the certificate from `certificate_arn`. To serve a domain outside the hosted zone, follow [Custom domains](#custom-domains-custom_aliases).
 

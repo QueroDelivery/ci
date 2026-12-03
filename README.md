@@ -73,9 +73,10 @@ Emits the list of workers declared in `.quero/workers/` of the calling repositor
 
 ### CI-LOCAL (`.github/workflows/ci_local.yml`)
 Runs semantic-release on the `main` branch. It is mainly used locally to generate releases.
+- Runs the same `yarn audit` as CI-BASE before the release. It only runs on `push`, so a high or critical vulnerability only warns and does not stop the release; an audit that cannot reach the registry fails the run
 
 ### CI-S3 (`.github/workflows/ci_s3_deploy_multi_environment.yml`)
-Builds a single-page application, provisions S3 and CloudFront with Terraform, uploads the build, and invalidates the cache. Caller workflows, the required release pin, inputs, and secrets are documented in [docs/s3-spa.md](docs/s3-spa.md). Preview cleanup lives in `.github/workflows/ci_s3_clear_preview.yml`.
+Builds a single-page application, provisions S3 and CloudFront with Terraform, uploads the build, and invalidates the cache. Runs the same `yarn audit` as CI-BASE in preview (blocks the pull request) and stage (only warns); see [docs/s3-spa.md](docs/s3-spa.md). Caller workflows, the required release pin, inputs, and secrets are documented in [docs/s3-spa.md](docs/s3-spa.md). Preview cleanup lives in `.github/workflows/ci_s3_clear_preview.yml`.
 
 ## Workers convention (`.quero/workers/`)
 
