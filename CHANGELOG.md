@@ -1,3 +1,10 @@
+# [5.21.0](https://github.com/QueroDelivery/ci/compare/v5.20.0...v5.21.0) (2026-12-04)
+
+
+### Features
+
+* **ci:** run the yarn audit in the SPA and CI-LOCAL workflows ([2aafc90](https://github.com/QueroDelivery/ci/commit/2aafc90a6bd225992043ac94a5b41f7dc63fcd10))
+
 # [5.20.0](https://github.com/QueroDelivery/ci/compare/v5.19.0...v5.20.0) (2026-12-01)
 
 
