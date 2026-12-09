@@ -430,9 +430,11 @@ jobs:
       # Blocks on pull requests (preview); on any other event (stage) it only
       # warns, so an advisory published after the merge does not stop the deploy
       # of code already reviewed. Production skips it, like the other checks.
-      # Only an advisory that has a fixed version blocks: without one there is
-      # nothing to upgrade to, and the pull request would stay blocked until the
-      # package is replaced or removed. Those are still listed, with a warning.
+      # Only an advisory with a fixed version in the installed major blocks:
+      # without one there is nothing to upgrade to inside the version range the
+      # service uses, and the pull request would stay blocked until the package
+      # is replaced, removed or taken to another major. Those are still listed,
+      # with a warning, apart from the ones with no fixed version at all.
       # The registry marks "no fixed version" with patched_versions "<0.0.0".
       # yarn audit only exists in Yarn 1: on Yarn 2+ the step warns and skips.
       - name: Security audit (high and critical)
@@ -460,20 +462,64 @@ jobs:
           fi
           echo "yarn audit: $summary"
 
-          # One line per advisory: --json repeats the advisory for each dependency path.
-          advisories="$(jq -rR 'fromjson? | select(.type == "auditAdvisory") | .data.advisory
-            | select(.severity == "high" or .severity == "critical")
-            | "\(if .patched_versions == "<0.0.0" then "no-fix" else "has-fix" end) \(.severity) \(.module_name) \(.vulnerable_versions) (fixed in \(.patched_versions)): \(.title) \(.url)"' \
-            "$report" | sort -u)"
+          # One line per advisory and installed version: --json repeats the
+          # advisory for each dependency path. The class comes first:
+          #   no-fix       the registry has no fixed version
+          #   other-major  the fix exists only in a major other than the installed one
+          #   has-fix      a fixed version in the installed major exists (or the range
+          #                could not be read: fail closed)
+          advisories="$(node - "$report" <<'JS' | sort -u
+          const fs = require('fs');
+          const parse = (s) => s.split('.').map((n) => parseInt(n, 10) || 0).concat([0, 0, 0]).slice(0, 3);
+          const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+          const COMPARATOR = /^(>=|<=|>|<|=)?v?(\d+(?:\.\d+){0,2})$/;
+          // Does any version of the major satisfy the range? Unreadable range: yes.
+          function reachesMajor(range, major) {
+            return range.split('||').some((alternative) => {
+              let lo = [major, 0, 0], loInc = true, hi = [major + 1, 0, 0], hiInc = false;
+              for (const token of alternative.trim().split(/\s+/)) {
+                if (token === '' || token === '*') { continue; }
+                const m = COMPARATOR.exec(token);
+                if (!m) { return true; }
+                const [op, v] = [m[1] || '=', parse(m[2])];
+                if (op === '>=' && cmp(v, lo) > 0) { lo = v; loInc = true; }
+                if (op === '>' && cmp(v, lo) >= 0) { lo = v; loInc = false; }
+                if (op === '<' && cmp(v, hi) <= 0) { hi = v; hiInc = false; }
+                if (op === '<=' && cmp(v, hi) < 0) { hi = v; hiInc = true; }
+                if (op === '=') {
+                  if (cmp(v, lo) > 0 || (cmp(v, lo) === 0 && !loInc)) { lo = v; loInc = true; }
+                  if (cmp(v, hi) < 0 || (cmp(v, hi) === 0 && !hiInc)) { hi = v; hiInc = true; }
+                }
+              }
+              return cmp(lo, hi) < 0 || (cmp(lo, hi) === 0 && loInc && hiInc);
+            });
+          }
+          for (const line of fs.readFileSync(process.argv[2], 'utf8').split('\n')) {
+            let entry;
+            try { entry = JSON.parse(line); } catch { continue; }
+            if (entry.type !== 'auditAdvisory') { continue; }
+            const a = entry.data.advisory;
+            if (a.severity !== 'high' && a.severity !== 'critical') { continue; }
+            const versions = [...new Set((a.findings || []).map((f) => f.version))];
+            for (const installed of versions.length ? versions : ['0.0.0']) {
+              let kind = 'has-fix';
+              if (a.patched_versions === '<0.0.0') { kind = 'no-fix'; }
+              else if (versions.length && !reachesMajor(a.patched_versions, parse(installed)[0])) { kind = 'other-major'; }
+              console.log(`${kind} ${a.severity} ${a.module_name}@${installed} ${a.vulnerable_versions} (fixed in ${a.patched_versions}): ${a.title} ${a.url}`);
+            }
+          }
+          JS
+          )"
 
           fixable="$(grep -c '^has-fix ' <<< "$advisories" || true)"
+          otherMajor="$(grep -c '^other-major ' <<< "$advisories" || true)"
           unfixable="$(grep -c '^no-fix ' <<< "$advisories" || true)"
 
           # The summary reports high/critical but no advisory was read: the
           # format changed or the output was cut short. Fail instead of letting
           # it pass.
           found="$(jq -r '.high + .critical' <<< "$summary")"
-          if [ "$found" -gt 0 ] && [ "$((fixable + unfixable))" -eq 0 ]; then
+          if [ "$found" -gt 0 ] && [ "$((fixable + otherMajor + unfixable))" -eq 0 ]; then
             echo "::error::yarn audit counts $found high/critical occurrence(s), but no advisory came in the output."
             exit 1
           fi
@@ -484,13 +530,19 @@ jobs:
             echo "::warning::yarn audit: $unfixable high/critical advisory(ies) with no fixed version (listed above). They do not block; the way out is to replace or remove the package."
           fi
 
+          if [ "$otherMajor" -gt 0 ]; then
+            echo "Fixed only in another major than the installed one (these do not block):"
+            grep '^other-major ' <<< "$advisories" | cut -d' ' -f2-
+            echo "::warning::yarn audit: $otherMajor high/critical advisory(ies) fixed only in another major (listed above). They do not block; plan the major upgrade."
+          fi
+
           if [ "$fixable" -eq 0 ]; then
             exit 0
           fi
 
-          echo "With a fixed version:"
+          echo "With a fixed version in the installed major:"
           grep '^has-fix ' <<< "$advisories" | cut -d' ' -f2-
-          echo "::$LEVEL::yarn audit found $fixable high/critical advisory(ies) with a fixed version (listed above). Upgrade the dependencies before merging."
+          echo "::$LEVEL::yarn audit found $fixable high/critical advisory(ies) with a fixed version in the installed major (listed above). Upgrade the dependencies before merging."
           [ "$LEVEL" = warning ] || exit 1
 
       - name: Test coverage
