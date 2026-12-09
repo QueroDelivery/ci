@@ -1,3 +1,10 @@
+# [5.22.0](https://github.com/QueroDelivery/ci/compare/v5.21.0...v5.22.0) (2026-12-09)
+
+
+### Features
+
+* **ci:** block the yarn audit only on advisories fixed in the installed major ([d82e704](https://github.com/QueroDelivery/ci/commit/d82e704b1929df0119e961c944f1e8509e372eff))
+
 # [5.21.0](https://github.com/QueroDelivery/ci/compare/v5.20.0...v5.21.0) (2026-12-04)
 
 
