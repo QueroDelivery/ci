@@ -44,6 +44,9 @@ Deploys the previously built image to Kubernetes.
 - Renders manifests with `envsubst` and applies them with `kubectl`
 - Manages deployment metadata in `.deploys/service.json`
 - Optionally comments on the pull request with the deployed image
+- In PR previews (`WF_KUBE_NAME` ending in `-pr-<number>`), uses the default certificate of the cluster instead of requesting one per preview, which uses up the weekly Let's Encrypt quota of the domain:
+  - an ingress with any TLS host other than the preview host keeps its own certificate;
+  - set `WF_PREVIEW_OWN_CERTIFICATE: true` when the default certificate does not cover the preview domain.
 - Optionally gives the pod an AWS identity through IRSA with `WF_KUBE_SERVICE_ACCOUNT_ROLE_ARN`, an IAM role ARN:
   - it creates a ServiceAccount named after the service (`WF_SERVICE_NAME`) in the deployment's namespace, annotated with `eks.amazonaws.com/role-arn`, and the Deployment runs with it;
   - the role's trust policy must allow `system:serviceaccount:<namespace>:<service name>`. For PR previews, use a wildcard on the namespace, e.g. `<service>-pr-*`;
