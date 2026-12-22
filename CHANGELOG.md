@@ -1,3 +1,15 @@
+# [5.23.0](https://github.com/QueroDelivery/ci/compare/v5.22.0...v5.23.0) (2026-12-22)
+
+
+### Bug Fixes
+
+* **k8s:** keep the own certificate of previews outside the cluster certificate domain ([3eeaea2](https://github.com/QueroDelivery/ci/commit/3eeaea246f92790e73b418820e08dc1504290fe7))
+
+
+### Features
+
+* **k8s:** use the cluster certificate in PR previews ([a49d063](https://github.com/QueroDelivery/ci/commit/a49d06306094f9446f6dcb18e8ba33e22e8abd63))
+
 # [5.22.0](https://github.com/QueroDelivery/ci/compare/v5.21.0...v5.22.0) (2026-12-09)
 
 
