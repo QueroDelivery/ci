@@ -68,6 +68,14 @@ on:
         type: string
         required: false
         default: new
+      WF_PREVIEW_CLUSTER_CERTIFICATE_DOMAIN:
+        description: >
+          Domain covered by the default (wildcard) certificate of the cluster. A PR preview on
+          this domain uses that certificate. On any other domain, or when empty, the preview
+          keeps its own certificate.
+        type: string
+        required: false
+        default: .stg.services.quero.io
       WF_KUBE_SERVICE_ACCOUNT_ROLE_ARN:
         description: >
           IAM role ARN for the pod (IRSA). When set, the namespace gets a ServiceAccount
@@ -276,6 +284,37 @@ jobs:
               envsubst < "$file" > "rendered/$(basename $file)"
             fi
           done
+
+      # One certificate per preview uses up the weekly Let's Encrypt quota of the domain,
+      # which production shares. Without the annotation and the secret, the ingress
+      # controller serves the default certificate of the cluster, a wildcard. A preview on a
+      # domain it does not cover, or with any other TLS host, keeps its own certificate.
+      - name: Use the cluster certificate in PR previews
+        if: ${{ !inputs.WF_GITOPS_MODE }}
+        env:
+          KUBE_NAME: ${{ inputs.WF_KUBE_NAME }}
+          KUBE_DOMAIN: ${{ secrets.WF_KUBE_DOMAIN }}
+          CLUSTER_CERTIFICATE_DOMAIN: ${{ inputs.WF_PREVIEW_CLUSTER_CERTIFICATE_DOMAIN }}
+        run: |
+          if [[ ! "${KUBE_NAME}" =~ -pr-[0-9]+$ ]]; then
+            echo "Not a PR preview: the ingress keeps its own certificate"
+            exit 0
+          fi
+
+          if [ -z "${CLUSTER_CERTIFICATE_DOMAIN}" ] || [ "${KUBE_DOMAIN}" != "${CLUSTER_CERTIFICATE_DOMAIN}" ]; then
+            echo "The default certificate does not cover the preview domain: the ingress keeps its own certificate"
+            exit 0
+          fi
+
+          export PREVIEW_HOST="${KUBE_NAME}${KUBE_DOMAIN}"
+          OTHER_HOSTS=$(yq e '[.spec.tls[].hosts[] | select(. != strenv(PREVIEW_HOST))] | length' rendered/ingress.yaml)
+          if [ "${OTHER_HOSTS}" != "0" ]; then
+            echo "The ingress has other TLS hosts: it keeps its own certificate"
+            exit 0
+          fi
+
+          yq e -i 'del(.metadata.annotations."kubernetes.io/tls-acme") | del(.spec.tls[].secretName)' rendered/ingress.yaml
+          echo "The preview uses the default certificate of the cluster"
 
       - name: Apply manifests
         if: ${{ !inputs.WF_GITOPS_MODE }}
